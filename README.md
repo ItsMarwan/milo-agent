@@ -1,12 +1,8 @@
+# Milo 🔵
+> milo is [itsmarwan.xyz](https://itsmarwan.xyz)'s ai agent helper. ask it any question and it will respond back fully.
 
----
-title: ItsMarwan AI
-emoji: 🌐
-colorFrom: purple
-colorTo: indigo
-sdk: gradio
-app_file: app.py
-python_version: "3.12"
-startup_duration_timeout: 1h
-short_description: ItsMarwan AI assistant
----
+> [!TIP]
+> if you encounter any issue contact me at contact@itsmarwan.xyz or itsmarwanuefn@gmail.com,
+
+> [!NOTE]
+> currently in beta but if he responds he responds. i dont expect it to keep working forever but i will try to keep it up.
