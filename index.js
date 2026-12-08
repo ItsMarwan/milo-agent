@@ -254,12 +254,11 @@ async function loadDocumentation(env) {
       console.log("Milo documentation loaded from KV.");
     }
 
-    
-    
-    
-    // Extract original documents using the actual GitHub/website bundle format.
+    // Extract original documents using the actual GitHub bundle format.
+    // Example: <!-- MILO-DOC: documentation/account/redeem.md -->
+
     const sourcePattern =
-      /^## Source:\s*`([^`\r\n]+)`\s*$/gm;
+      /^<!--\s*MILO-DOC:\s*([^\r\n]+?)\s*-->\s*$/gm;
 
     const matches = [...bundle.matchAll(sourcePattern)];
     const loaded = [];
@@ -269,19 +268,25 @@ async function loadDocumentation(env) {
 
       let path = match[1].trim().replace(/\\/g, "/");
 
-      // Restore the documentation/ prefix expected by Milo's retrieval system.
+      // Normalize paths for the retrieval system.
+      path = path.replace(/^\/+/, "");
+
       if (!path.startsWith("documentation/")) {
         path = `documentation/${path}`;
       }
 
       const start = match.index + match[0].length;
-      const end = i + 1 < matches.length
-        ? matches[i + 1].index
-        : bundle.length;
+      const end =
+        i + 1 < matches.length
+          ? matches[i + 1].index
+          : bundle.length;
 
       const content = bundle.slice(start, end).trim();
 
-      if (!/\.(md|markdown|txt)$/i.test(path)) continue;
+      if (!/\.(md|markdown|txt)$/i.test(path)) {
+        console.warn("Skipping unsupported documentation file:", path);
+        continue;
+      }
 
       if (content) {
         loaded.push({ path, content });
@@ -290,7 +295,7 @@ async function loadDocumentation(env) {
 
     if (!matches.length) {
       throw new Error(
-        "No documentation source sections found. Expected ## Source: `path` markers."
+        "No documentation source sections found. Expected <!-- MILO-DOC: path --> markers."
       );
     }
 
@@ -305,6 +310,7 @@ async function loadDocumentation(env) {
         `Found ${loaded.length} documents. Maximum: ${MAX_DOCUMENT_FILES}.`
       );
     }
+
 
 
     const chunks = loaded.flatMap((file) =>
@@ -589,139 +595,262 @@ function extractTextFromModelResult(result) {
   return "";
 }
 
-function describeModelResult(result) {
-  const choice = result?.choices?.[0];
-  const message = choice?.message;
 
+function describeModelResult(result) {
   return {
     type: typeof result,
-    topLevelKeys: Object.keys(result || {}),
-
-    choicesLength: result?.choices?.length ?? 0,
-
-    firstChoice: choice ? {
-      keys: Object.keys(choice),
-      finishReason: choice.finish_reason ?? null,
-      messageType: typeof choice.message,
-
-      message: message ? {
-        keys: Object.keys(message),
-        role: message.role ?? null,
-        contentType: typeof message.content,
-        contentLength:
-          typeof message.content === "string"
-            ? message.content.length
-            : null,
-        reasoningContentType: typeof message.reasoning_content,
-        reasoningContentLength:
-          typeof message.reasoning_content === "string"
-            ? message.reasoning_content.length
-            : null,
-        refusal: message.refusal ?? null
-      } : null
-    } : null,
-
-    usage: result?.usage ?? null
+    constructor: result?.constructor?.name ?? null,
+    isReadableStream: result instanceof ReadableStream,
+    isResponse: result instanceof Response,
+    ownKeys: Reflect.ownKeys(result ?? {}),
+    prototype: Object.getOwnPropertyNames(
+      Object.getPrototypeOf(result ?? {})
+    ),
+    stringValue: String(result),
+    jsonValue: (() => {
+      try {
+        return JSON.stringify(result);
+      } catch (error) {
+        return `JSON error: ${String(error)}`;
+      }
+    })()
   };
 }
+
 
 function sseFrame(data) {
   return `data: ${JSON.stringify(data)}\n\n`;
 }
+
 
 function streamResponse(aiStream, options) {
   const { format, id, model, references, cors } = options;
   const reader = aiStream.getReader();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
+
   let buffer = "";
   let finished = false;
-  let accumulated = "";
 
   const stream = new ReadableStream({
     async pull(controller) {
+      if (finished) return;
+
       try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) {
-            if (buffer.trim()) emitFrame(buffer, controller);
-            if (references.length) {
-              const marker = `\n\n<!--MILO_REFERENCES:${JSON.stringify(references)}-->`;
-              if (format === "openai") {
-                controller.enqueue(encoder.encode(sseFrame({ id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, delta: { content: marker }, finish_reason: null }] })));
-              } else {
-                controller.enqueue(encoder.encode(sseFrame({ response: marker })));
-              }
-            }
-            if (format === "openai") {
-              controller.enqueue(encoder.encode(sseFrame({ id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })));
-            }
-            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-            controller.close();
-            finished = true;
-            return;
+        const { value, done } = await reader.read();
+
+        if (done) {
+          buffer += decoder.decode();
+
+          if (buffer.trim()) {
+            emitFrame(buffer, controller);
           }
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split(/\r?\n\r?\n/);
-          buffer = frames.pop() || "";
-          for (const frame of frames) emitFrame(frame, controller);
+
+          finishStream(controller);
           return;
         }
+
+        buffer += decoder.decode(value, { stream: true });
+
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() || "";
+
+        for (const frame of frames) {
+          const upstreamDone = emitFrame(frame, controller);
+
+          if (upstreamDone) {
+            buffer = "";
+
+            try {
+              await reader.cancel();
+            } catch {}
+
+            finishStream(controller);
+            return;
+          }
+        }
       } catch (error) {
+        console.error("Milo stream error:", error);
         controller.error(error);
+        finished = true;
       }
     },
+
     async cancel(reason) {
-      if (!finished) await reader.cancel(reason);
+      if (!finished) {
+        finished = true;
+        await reader.cancel(reason);
+      }
     }
   });
 
+  function finishStream(controller) {
+    if (finished) return;
+
+    if (references?.length) {
+      const marker =
+        `\n\n<!--MILO_REFERENCES:${JSON.stringify(references)}-->`;
+
+      if (format === "openai") {
+        controller.enqueue(
+          encoder.encode(
+            sseFrame({
+              id,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model,
+              choices: [
+                {
+                  index: 0,
+                  delta: { content: marker },
+                  finish_reason: null
+                }
+              ]
+            })
+          )
+        );
+      } else {
+        controller.enqueue(
+          encoder.encode(sseFrame({ response: marker }))
+        );
+      }
+    }
+
+    if (format === "openai") {
+      controller.enqueue(
+        encoder.encode(
+          sseFrame({
+            id,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model,
+            choices: [
+              {
+                index: 0,
+                delta: {},
+                finish_reason: "stop"
+              }
+            ]
+          })
+        )
+      );
+    }
+
+    controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+
+    finished = true;
+    controller.close();
+  }
+
   function emitFrame(frame, controller) {
-    const dataLines = frame.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim());
-    if (!dataLines.length) return;
+    const dataLines = frame
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim());
+
+    if (!dataLines.length) return false;
+
     const raw = dataLines.join("\n");
-    if (!raw || raw === "[DONE]") return;
+
+    if (!raw) return false;
+
+    // Detect the upstream completion event.
+    if (raw === "[DONE]") {
+      return true;
+    }
+
     let parsed;
-    try { parsed = JSON.parse(raw); } catch { parsed = { response: raw }; }
+
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = { response: raw };
+    }
 
     if (format === "api-chat") {
-      const text = typeof parsed.response === "string"
-        ? parsed.response
-        : parsed.choices?.[0]?.delta?.content || parsed.choices?.[0]?.message?.content || "";
+      const text =
+        typeof parsed.response === "string"
+          ? parsed.response
+          : typeof parsed.choices?.[0]?.delta?.content === "string"
+            ? parsed.choices[0].delta.content
+            : typeof parsed.choices?.[0]?.message?.content === "string"
+              ? parsed.choices[0].message.content
+              : "";
+
       if (text) {
-        accumulated += text;
-        controller.enqueue(encoder.encode(sseFrame({ response: text })));
+        controller.enqueue(
+          encoder.encode(sseFrame({ response: text }))
+        );
       }
-      return;
+
+      return parsed.choices?.[0]?.finish_reason != null;
     }
 
     if (parsed.choices?.[0]?.delta) {
       const delta = parsed.choices[0].delta;
-      if (typeof delta.content === "string") accumulated += delta.content;
-      controller.enqueue(encoder.encode(sseFrame({
-        id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model,
-        choices: [{ index: 0, delta, finish_reason: null }]
-      })));
-      return;
+
+      controller.enqueue(
+        encoder.encode(
+          sseFrame({
+            id,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model,
+            choices: [
+              {
+                index: 0,
+                delta,
+                finish_reason: null
+              }
+            ]
+          })
+        )
+      );
+
+      return parsed.choices[0].finish_reason != null;
     }
 
-    const text = typeof parsed.response === "string" ? parsed.response : "";
+    const text =
+      typeof parsed.response === "string"
+        ? parsed.response
+        : "";
+
     if (text) {
-      accumulated += text;
-      controller.enqueue(encoder.encode(sseFrame({
-        id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model,
-        choices: [{ index: 0, delta: { content: text }, finish_reason: null }]
-      })));
+      controller.enqueue(
+        encoder.encode(
+          sseFrame({
+            id,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model,
+            choices: [
+              {
+                index: 0,
+                delta: { content: text },
+                finish_reason: null
+              }
+            ]
+          })
+        )
+      );
     }
+
+    return false;
   }
 
   const headers = new Headers(cors);
+
   headers.set("Content-Type", "text/event-stream; charset=utf-8");
   headers.set("Cache-Control", "no-cache, no-store, no-transform");
   headers.set("Connection", "keep-alive");
   headers.set("X-Content-Type-Options", "nosniff");
-  return new Response(stream, { status: 200, headers });
+
+  return new Response(stream, {
+    status: 200,
+    headers
+  });
 }
+
 
 async function handleChatRequest(request, env, format) {
   let body;
@@ -743,6 +872,14 @@ async function handleChatRequest(request, env, format) {
     let relevantDocs = retrieveDocuments(normalized.currentMessage, docs);
     relevantDocs = addIntentDocuments(normalized.currentMessage, relevantDocs, docs);
     const references = buildPublicReferences(relevantDocs);
+    console.log("Milo reference diagnostic:", {
+      retrievedChunks: relevantDocs.length,
+      referencesCount: references.length,
+      references,
+      retrievedSources: relevantDocs.map((chunk) =>
+        chunk.match(/Source:\s*(.*?)\s*\|/)?.[1] || "Unknown"
+      )
+    });
     const messages = [
       { role: "system", content: makeSystemMessage(relevantDocs) },
       ...normalized.history,
@@ -820,58 +957,115 @@ async function handleChatRequest(request, env, format) {
       model: MODEL_ID,
       choices: [{ index: 0, message: { role: "assistant", content: finalAnswer }, finish_reason: "stop" }]
     }, 200, request);
-  } catch (error) {
-    console.error("Milo request failed:", {
-      message: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : null
+  
+  }catch (error) {
+    let errorDetails;
+
+    if (error instanceof Error) {
+      errorDetails = {
+        name: error.name,
+        message: error.message,
+        stack: error.stack,
+        cause: error.cause
+      };
+    } else {
+      errorDetails = {
+        value: String(error)
+      };
+    }
+
+    console.error("Milo AI request failed:", {
+      model: MODEL_ID,
+      ...errorDetails
     });
 
     return jsonResponse({
       error: {
         message: "Milo is temporarily unavailable. Please try again shortly.",
-        details: error instanceof Error ? error.message : String(error)
+        details: errorDetails.message || errorDetails.value || "Unknown AI error"
       }
     }, 502, request);
   }
 }
 
-function getGradioPrompt(body) {
+
+function getGradioInput(body) {
   if (!body || !Array.isArray(body.data) || typeof body.data[0] !== "string") {
     throw new Error('The Gradio request must include a data array with the user message at data[0].');
   }
 
   const prompt = body.data[0].trim();
+
   if (!prompt) throw new Error("The user message cannot be empty.");
   if (prompt.length > 12000) throw new Error("The user message is too long.");
-  return prompt;
+
+  const history = Array.isArray(body.data[1])
+    ? body.data[1]
+        .filter(item =>
+          item &&
+          (item.role === "user" || item.role === "assistant")
+        )
+        .map(item => ({
+          role: item.role,
+          content: getMessageText(item.content).slice(0, 2000)
+        }))
+        .filter(item => item.content.trim())
+        .slice(-MAX_HISTORY_MESSAGES)
+    : [];
+
+  return { prompt, history };
 }
+
+
 
 async function handleGradioStart(request, env) {
   if (!env.SESSIONS) {
-    return jsonResponse({ error: { message: "The SESSIONS KV binding is not configured." } }, 500, request);
+    return jsonResponse(
+      { error: { message: "The SESSIONS KV binding is not configured." } },
+      500,
+      request
+    );
   }
 
   let body;
+
   try {
     body = await request.json();
   } catch {
-    return jsonResponse({ error: { message: "Request body must be valid JSON." } }, 400, request);
+    return jsonResponse(
+      { error: { message: "Request body must be valid JSON." } },
+      400,
+      request
+    );
   }
 
-  let prompt;
+  let input;
+
   try {
-    prompt = getGradioPrompt(body);
+    input = getGradioInput(body);
   } catch (error) {
-    return jsonResponse({ error: { message: error.message } }, 400, request);
+    return jsonResponse(
+      { error: { message: error.message } },
+      400,
+      request
+    );
   }
+
+  // Streaming is explicitly enabled only when stream === true.
+  // Missing or false keeps the existing Gradio event ID workflow.
+  const wantsStream = body.stream === true;
 
   const eventId = crypto.randomUUID();
   const storageKey = `gradio:respond:${eventId}`;
 
   try {
-    const headers = new Headers({ "Content-Type": "application/json" });
+    const headers = new Headers({
+      "Content-Type": "application/json"
+    });
+
     const origin = request.headers.get("Origin");
     const referer = request.headers.get("Referer");
+
     if (origin) headers.set("Origin", origin);
     if (referer) headers.set("Referer", referer);
 
@@ -879,14 +1073,29 @@ async function handleGradioStart(request, env) {
       method: "POST",
       headers,
       body: JSON.stringify({
-        messages: [{ role: "user", content: prompt }],
-        stream: false,
+        messages: [
+          ...input.history,
+          { role: "user", content: input.prompt }
+        ],
+        stream: wantsStream,
         max_completion_tokens: 320
       })
     });
 
-    const completionResponse = await handleChatRequest(internalRequest, env, "api-chat");
+    const completionResponse = await handleChatRequest(
+      internalRequest,
+      env,
+      "api-chat"
+    );
+
+    // Streaming mode: return the live SSE response directly.
+    if (wantsStream) {
+      return completionResponse;
+    }
+
+    // Non-streaming mode: preserve the existing event ID workflow.
     let completion;
+
     try {
       completion = await completionResponse.json();
     } catch {
@@ -922,14 +1131,24 @@ async function handleGradioStart(request, env) {
       expirationTtl: 300
     });
 
-    return jsonResponse({ event_id: eventId }, 200, request);
+    return jsonResponse(
+      { event_id: eventId },
+      200,
+      request
+    );
+
   } catch (error) {
     console.error("Milo Gradio request failed:", error);
+
     return jsonResponse({
-      error: { message: "Milo is temporarily unavailable. Please try again shortly." }
+      error: {
+        message: "Milo is temporarily unavailable. Please try again shortly.",
+        details: error instanceof Error ? error.message : String(error)
+      }
     }, 502, request);
   }
 }
+
 
 async function handleGradioResult(request, env, eventId) {
   if (!env.SESSIONS) {
@@ -1035,3 +1254,6 @@ export default {
     return jsonResponse({ error: { message: "Not found" } }, 404, request);
   }
 };
+
+
+this is the worker.
