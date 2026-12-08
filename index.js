@@ -4,11 +4,16 @@ const DOCS_KV_KEY = "milo:documentation-bundle:v1";
 const DOCS_KV_TTL_SECONDS = 600;
 const DOCS_CACHE_TTL_MS = 5 * 60 * 1000;
 const ASSETS_API_URL = "https://api.itsmarwan.xyz/v1/assets?all=true";
+const BUNDLES_API_URL = "https://api.itsmarwan.xyz/v1/bundles";
+const PLANS_API_URL = "https://api.itsmarwan.xyz/v1/plans";
+const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
 const ASSETS_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_RETRIEVED_ASSETS = 5;
 
 let assetsCache = null;
 let assetsLoadPromise = null;
+let catalogCache = null;
+let catalogLoadPromise = null;
 
 const ALLOWED_DOMAIN = "itsmarwan.xyz";
 const MAX_HISTORY_MESSAGES = 8;
@@ -84,6 +89,17 @@ ASSET KNOWLEDGE:
 - If no relevant asset information is supplied, do not invent asset details.
 - For follow-up questions, use the previous conversation to understand which asset the user means.
 - Always use the asset's supplied URL when linking to it.
+
+BUNDLE AND SUBSCRIPTION KNOWLEDGE:
+- You may receive bundle and subscription plan information retrieved from the official ItsMarwan APIs.
+- Use the supplied information when answering questions about bundles and subscriptions.
+- Bundle information includes titles, descriptions, prices, discounts, included asset counts and URLs.
+- Subscription information includes plan names, perks, monthly and yearly prices, included asset counts and URLs.
+- Never invent prices, discounts, benefits, download limits or subscription conditions.
+- A null price means that the corresponding price is not available. Do not invent one.
+- Do not confuse bundles with subscription plans.
+- Do not claim that a bundle includes specific assets unless the supplied information confirms it.
+- Always use the supplied URL when linking to a bundle or subscription.
 
 Use the internal context only to determine accurate answers. Do not mention the context itself to the customer.`;
 
@@ -452,6 +468,99 @@ async function loadAssets() {
   }
 }
 
+async function loadCatalog() {
+  if (
+    catalogCache &&
+    Date.now() - catalogCache.loadedAt < CATALOG_CACHE_TTL_MS
+  ) {
+    return catalogCache;
+  }
+
+  if (catalogLoadPromise) {
+    return catalogLoadPromise;
+  }
+
+  catalogLoadPromise = (async () => {
+    async function fetchCatalogEndpoint(url, key) {
+      try {
+        const response = await fetch(url, {
+          headers: { Accept: "application/json" }
+        });
+
+        if (!response.ok) {
+          throw new Error(`${key} API failed (${response.status}).`);
+        }
+
+        const result = await response.json();
+
+        if (!result.ok || !Array.isArray(result[key])) {
+          throw new Error(`Invalid ${key} API response.`);
+        }
+
+        console.log(`Milo: Loaded ${result[key].length} ${key}.`);
+        return result[key];
+      } catch (error) {
+        console.error(`Milo: ${key} retrieval failed:`, error);
+        return [];
+      }
+    }
+
+    const [bundles, plans] = await Promise.all([
+      fetchCatalogEndpoint(BUNDLES_API_URL, "bundles"),
+      fetchCatalogEndpoint(PLANS_API_URL, "plans")
+    ]);
+
+    const result = {
+      bundles,
+      plans,
+      loadedAt: Date.now()
+    };
+
+    catalogCache = result;
+    return result;
+  })();
+
+  try {
+    return await catalogLoadPromise;
+  } finally {
+    catalogLoadPromise = null;
+  }
+}
+
+function retrieveRelevantBundles(query, bundles) {
+  return retrieveAssetsFromList(query, bundles);
+}
+
+function formatCatalogContext(bundles, plans) {
+  const sections = [];
+
+  if (bundles.length) {
+    sections.push(
+      "AVAILABLE BUNDLES:\n" +
+      bundles.map((bundle, index) => [
+        `BUNDLE ${index + 1}`,
+        JSON.stringify(bundle, null, 2)
+      ].join("\n")).join("\n\n")
+    );
+  }
+
+  if (plans.length) {
+    sections.push(
+      "AVAILABLE SUBSCRIPTION PLANS:\n" +
+      plans.map((plan, index) => [
+        `PLAN ${index + 1}`,
+        JSON.stringify(plan, null, 2)
+      ].join("\n")).join("\n\n")
+    );
+  }
+
+  if (!sections.length) {
+    return "No bundle or subscription information is currently available.";
+  }
+
+  return sections.join("\n\n");
+}
+
 function normalizeAssetText(value) {
   return String(value || "")
     .toLowerCase()
@@ -737,7 +846,13 @@ function normalizeIncomingMessages(messages) {
   return { currentMessage, history };
 }
 
-function makeSystemMessage(relevantDocs, relevantAssets = []) {
+
+function makeSystemMessage(
+  relevantDocs,
+  relevantAssets = [],
+  relevantBundles = [],
+  relevantPlans = []
+) {
   const documentationContext = relevantDocs.length
     ? relevantDocs.join("\n\n---\n\n")
     : "No relevant documentation excerpts were found for this question. Do not invent ItsMarwan-specific facts. Explain what cannot be confirmed.";
@@ -746,12 +861,19 @@ function makeSystemMessage(relevantDocs, relevantAssets = []) {
     ? `\n\nRELEVANT ITS MARWAN ASSETS:\n${formatAssetContext(relevantAssets)}`
     : "\n\nRELEVANT ITS MARWAN ASSETS:\nNo relevant assets were retrieved. Do not invent asset information.";
 
+  const catalogContext = `\n\n${formatCatalogContext(
+    relevantBundles,
+    relevantPlans
+  )}`;
+
   return `${SYSTEM_PROMPT}
 
 RELEVANT ITS MARWAN DOCUMENTATION:
 ${documentationContext}
-${assetContext}`;
+${assetContext}
+${catalogContext}`;
 }
+
 
 
 function createCompletionId() {
@@ -1057,6 +1179,8 @@ async function handleChatRequest(request, env, format) {
 
     // Retrieve relevant assets independently from documentation.
     let relevantAssets = [];
+    let relevantBundles = [];
+    let relevantPlans = [];
 
     try {
       relevantAssets = await retrieveAssets(
@@ -1072,8 +1196,32 @@ async function handleChatRequest(request, env, format) {
         }))
       });
     } catch (error) {
-      // Asset API failure must not break normal Milo conversations.
       console.error("Milo asset retrieval failed:", error);
+    }
+
+    try {
+      const catalog = await loadCatalog();
+
+      const previousContext = normalized.history
+        .slice(-4)
+        .map((message) => message.content)
+        .join("\n");
+
+      const catalogQuery = `${previousContext}\n${normalized.currentMessage}`;
+
+      relevantBundles = retrieveRelevantBundles(
+        catalogQuery,
+        catalog.bundles
+      );
+
+      relevantPlans = catalog.plans;
+
+      console.log("Milo catalog retrieval:", {
+        bundles: relevantBundles.map((bundle) => bundle.title),
+        plans: relevantPlans.map((plan) => plan.name)
+      });
+    } catch (error) {
+      console.error("Milo catalog retrieval failed:", error);
     }
 
     console.log("Milo reference diagnostic:", {
@@ -1087,7 +1235,12 @@ async function handleChatRequest(request, env, format) {
     const messages = [
       {
         role: "system",
-        content: makeSystemMessage(relevantDocs, relevantAssets)
+        content: makeSystemMessage(
+          relevantDocs,
+          relevantAssets,
+          relevantBundles,
+          relevantPlans
+        )
       },
       ...normalized.history,
       { role: "user", content: normalized.currentMessage }
