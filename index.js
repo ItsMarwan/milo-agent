@@ -3,6 +3,12 @@ const DOCS_URL = "https://raw.githubusercontent.com/ItsMarwan/milo-agent/main/bu
 const DOCS_KV_KEY = "milo:documentation-bundle:v1";
 const DOCS_KV_TTL_SECONDS = 600;
 const DOCS_CACHE_TTL_MS = 5 * 60 * 1000;
+const ASSETS_API_URL = "https://api.itsmarwan.xyz/v1/assets?all=true";
+const ASSETS_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_RETRIEVED_ASSETS = 5;
+
+let assetsCache = null;
+let assetsLoadPromise = null;
 
 const ALLOWED_DOMAIN = "itsmarwan.xyz";
 const MAX_HISTORY_MESSAGES = 8;
@@ -64,6 +70,20 @@ PURCHASE CLAIMING RULES:
 PRIVACY:
 - Never ask for passwords, card numbers, CVC, verification codes, private keys or API tokens.
 - Ask only a short follow-up if a safe, necessary detail is missing.
+
+ASSET KNOWLEDGE:
+- You may receive relevant asset information retrieved from the official ItsMarwan Assets API.
+- Use the supplied asset information when answering questions about products.
+- Assets can be identified by their title, ID, URL, description or features.
+- Use the asset description and shortDescription to explain what an item offers.
+- Use price, currency, free, sale and outOfStock for store information.
+- Do not assume an asset is free just because its price is zero. Check the free field.
+- Never invent technical specifications, functionality, setup instructions or compatibility.
+- API descriptions are not complete technical documentation.
+- If the user asks about a technical detail that is not provided, clearly say that you cannot verify it.
+- If no relevant asset information is supplied, do not invent asset details.
+- For follow-up questions, use the previous conversation to understand which asset the user means.
+- Always use the asset's supplied URL when linking to it.
 
 Use the internal context only to determine accurate answers. Do not mention the context itself to the customer.`;
 
@@ -382,6 +402,147 @@ async function loadDocumentation(env) {
 }
 
 
+async function loadAssets() {
+  if (
+    assetsCache &&
+    Date.now() - assetsCache.loadedAt < ASSETS_CACHE_TTL_MS
+  ) {
+    return assetsCache.items;
+  }
+
+  if (assetsLoadPromise) {
+    return assetsLoadPromise;
+  }
+
+  assetsLoadPromise = (async () => {
+    console.log("Milo: Fetching assets from API.");
+
+    const response = await fetch(ASSETS_API_URL, {
+      headers: {
+        Accept: "application/json"
+      }
+    });
+
+    if (!response.ok) {
+      throw new Error(`Assets API failed (${response.status}).`);
+    }
+
+    const result = await response.json();
+
+    if (!result.ok || !Array.isArray(result.items)) {
+      throw new Error("Invalid assets API response.");
+    }
+
+    const items = result.items;
+
+    assetsCache = {
+      items,
+      loadedAt: Date.now()
+    };
+
+    console.log(`Milo: Loaded ${items.length} assets.`);
+
+    return items;
+  })();
+
+  try {
+    return await assetsLoadPromise;
+  } finally {
+    assetsLoadPromise = null;
+  }
+}
+
+function normalizeAssetText(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function scoreAsset(asset, query) {
+  const normalizedQuery = normalizeAssetText(query);
+  const queryTokens = [...new Set(tokenize(query))];
+
+  if (!queryTokens.length) return 0;
+
+  const title = normalizeAssetText(asset.title);
+  const id = normalizeAssetText(asset.id);
+  const url = normalizeAssetText(asset.url);
+
+  // Exact asset identification.
+  if (
+    (title.length >= 4 && normalizedQuery.includes(title)) ||
+    (id.length >= 4 && normalizedQuery.includes(id)) ||
+    (url.length >= 8 && normalizedQuery.includes(url))
+  ) {
+    return 100;
+  }
+
+  const fields = [
+    { value: title, weight: 5 },
+    { value: id, weight: 4 },
+    { value: normalizeAssetText(asset.shortDescription), weight: 3 },
+    { value: normalizeAssetText(asset.description), weight: 2 },
+    {
+      value: normalizeAssetText((asset.categories || []).join(" ")),
+      weight: 2
+    }
+  ];
+
+  let score = 0;
+
+  for (const token of queryTokens) {
+    if (token.length < 2) continue;
+
+    for (const field of fields) {
+      if (field.value.split(" ").includes(token)) {
+        score += field.weight;
+      }
+    }
+  }
+
+  return score;
+}
+
+function retrieveAssetsFromList(query, assets) {
+  return assets
+    .map((asset) => ({
+      asset,
+      score: scoreAsset(asset, query)
+    }))
+    .filter((item) => item.score >= 2)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, MAX_RETRIEVED_ASSETS)
+    .map((item) => item.asset);
+}
+
+async function retrieveAssets(currentMessage, history = []) {
+  const assets = await loadAssets();
+
+  // Include recent conversation context so follow-up questions
+  // can still identify the previously discussed asset.
+  const previousContext = history
+    .slice(-4)
+    .map((message) => message.content)
+    .join("\n");
+
+  const query = `${previousContext}\n${currentMessage}`;
+
+  return retrieveAssetsFromList(query, assets);
+}
+
+function formatAssetContext(assets) {
+  if (!assets.length) return "";
+
+  return assets.map((asset, index) => {
+    return [
+      `ASSET ${index + 1}`,
+      JSON.stringify(asset, null, 2)
+    ].join("\n");
+  }).join("\n\n");
+}
+
+
 function tokenize(text) {
   return (String(text || "").toLowerCase().match(/[a-z0-9]+/g) || []).filter((token) => !STOPWORDS.has(token));
 }
@@ -576,12 +737,22 @@ function normalizeIncomingMessages(messages) {
   return { currentMessage, history };
 }
 
-function makeSystemMessage(relevantDocs) {
+function makeSystemMessage(relevantDocs, relevantAssets = []) {
   const documentationContext = relevantDocs.length
     ? relevantDocs.join("\n\n---\n\n")
     : "No relevant documentation excerpts were found for this question. Do not invent ItsMarwan-specific facts. Explain what cannot be confirmed.";
-  return `${SYSTEM_PROMPT}\n\nRELEVANT ITS MARWAN DOCUMENTATION:\n${documentationContext}`;
+
+  const assetContext = relevantAssets.length
+    ? `\n\nRELEVANT ITS MARWAN ASSETS:\n${formatAssetContext(relevantAssets)}`
+    : "\n\nRELEVANT ITS MARWAN ASSETS:\nNo relevant assets were retrieved. Do not invent asset information.";
+
+  return `${SYSTEM_PROMPT}
+
+RELEVANT ITS MARWAN DOCUMENTATION:
+${documentationContext}
+${assetContext}`;
 }
+
 
 function createCompletionId() {
   return `chatcmpl-${crypto.randomUUID()}`;
@@ -868,10 +1039,43 @@ async function handleChatRequest(request, env, format) {
   }
 
   try {
+        
     const docs = await loadDocumentation(env);
-    let relevantDocs = retrieveDocuments(normalized.currentMessage, docs);
-    relevantDocs = addIntentDocuments(normalized.currentMessage, relevantDocs, docs);
+
+    let relevantDocs = retrieveDocuments(
+      normalized.currentMessage,
+      docs
+    );
+
+    relevantDocs = addIntentDocuments(
+      normalized.currentMessage,
+      relevantDocs,
+      docs
+    );
+
     const references = buildPublicReferences(relevantDocs);
+
+    // Retrieve relevant assets independently from documentation.
+    let relevantAssets = [];
+
+    try {
+      relevantAssets = await retrieveAssets(
+        normalized.currentMessage,
+        normalized.history
+      );
+
+      console.log("Milo asset retrieval:", {
+        count: relevantAssets.length,
+        assets: relevantAssets.map((asset) => ({
+          id: asset.id,
+          title: asset.title
+        }))
+      });
+    } catch (error) {
+      // Asset API failure must not break normal Milo conversations.
+      console.error("Milo asset retrieval failed:", error);
+    }
+
     console.log("Milo reference diagnostic:", {
       retrievedChunks: relevantDocs.length,
       referencesCount: references.length,
@@ -881,7 +1085,10 @@ async function handleChatRequest(request, env, format) {
       )
     });
     const messages = [
-      { role: "system", content: makeSystemMessage(relevantDocs) },
+      {
+        role: "system",
+        content: makeSystemMessage(relevantDocs, relevantAssets)
+      },
       ...normalized.history,
       { role: "user", content: normalized.currentMessage }
     ];
@@ -1254,6 +1461,3 @@ export default {
     return jsonResponse({ error: { message: "Not found" } }, 404, request);
   }
 };
-
-
-this is the worker.
