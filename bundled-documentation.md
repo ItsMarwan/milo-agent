@@ -2031,8 +2031,8 @@ Token minting from the site returns rate-limit errors after 3/min or 15/hour.
 
 | Method / path | Auth | Returns |
 | --- | --- | --- |
-| `GET /v1/assets?q=&limit=20&offset=0` | none | Search listed assets. `limit` max 50; `q` max 100 chars; offset max 10,000. `?all=true` returns the whole catalog (tighter limits). Item: `id,title,description,url,thumbnail,categories,price,currency,free,sale{price,percentOff},outOfStock,createdAt`. |
-| `GET /v1/items/{id}` | none | Full item: description, gallery, categories, featured/new/free/outOfStock, price + sale details, specifications (formats, size, notes, instructions, includedAssets), review stats, subscriptionOnly, publicReleaseAt, includedInPlans. |
+| `GET /v1/assets?q=&limit=20&offset=0` | none | Search listed assets. `limit` max 50; `q` max 100 chars; offset max 10,000. `?all=true` returns the whole catalog (tighter limits). Item: `id,title,shortDescription,description,url,thumbnail,categories,price,currency,free,sale{price,percentOff},outOfStock,createdAt`. `shortDescription` is the card summary; `description` is the full item description. |
+| `GET /v1/items/{id}` | none | Full item: `shortDescription` (card summary), `description` (full item description), gallery, categories, featured/new/free/outOfStock, price + sale details, specifications (formats, size, notes, instructions, includedAssets), review stats, subscriptionOnly, publicReleaseAt, includedInPlans. |
 | `GET /v1/items/{id}/reviews?limit=10&offset=0` | none | Approved reviews (max 50 per page), sorted by helpful count then date: rating, title, body, helpfulCount, createdAt. |
 | `GET /v1/bundles?q=&featured=true&limit=&offset=` | none | Bundle list with regular/discounted price, savings, percentOff, discount, assetCount, cardOnly. |
 | `GET /v1/bundles/{id}` | none | Bundle detail with included assets and pricing breakdown. |
